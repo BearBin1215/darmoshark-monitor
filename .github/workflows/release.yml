@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build Windows x64
+    needs: check
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Verify package version
+        run: |
+          $metadata = cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo metadata.' }
+          $version = ($metadata.packages | Where-Object name -eq 'darmoshark-monitor').version
+          if ($env:RELEASE_TAG -cne "v$version") {
+            throw "Tag $env:RELEASE_TAG must match Cargo.toml version v$version."
+          }
+      - name: Build and package
+        run: |
+          ./build.ps1 -SkipTests -OutputDirectory package
+          New-Item -ItemType Directory -Path release | Out-Null
+          $archive = "darmoshark-monitor-$env:RELEASE_TAG-windows-x64.zip"
+          Compress-Archive -Path package/* -DestinationPath "release/$archive"
+          $hash = (Get-FileHash -LiteralPath "release/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive`n" | Set-Content -LiteralPath release/SHA256SUMS.txt -Encoding ascii -NoNewline
+      - name: Upload release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: release
+      - name: Select the pushed tag for release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          # git-cliff --current requires one tag at HEAD; this only changes the runner's clone.
+          while IFS= read -r tag; do
+            if [[ "$tag" != "$RELEASE_TAG" ]]; then
+              git tag --delete -- "$tag"
+            fi
+          done < <(git tag --points-at HEAD)
+      - name: Generate release notes from commits
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
+        with:
+          version: v2.14.2
+          args: --current --strip header --output RELEASE_NOTES.md
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          options=()
+          if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" release/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$RELEASE_TAG" --notes-file RELEASE_NOTES.md "${options[@]}"

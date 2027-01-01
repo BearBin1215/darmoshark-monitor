@@ -1,0 +1,14 @@
+/target/
+/.research/
+/dist/
+/package/
+/release/
+/RELEASE_NOTES.md
+.env
+.env.*
+!.env.example
+*.log
+/darmoshark-diagnostic.txt
+/diagnostic.txt
+Thumbs.db
+Desktop.ini
